@@ -130,7 +130,7 @@ function Lanes({
   tracks, clips, selectedClipIds, selectedTrackId,
   zoom, engine, samples, waveCache, snapDivision,
   loopStart, loopEnd, loopEnabled,
-  dispatch, onClipContext, onLaneScroll, scrollRef,
+  dispatch, onClipContext, onDropAudio, onLaneScroll, scrollRef,
   totalBeats, trackHeight, outlined,
 }) {
   const innerWidth = totalBeats * zoom;
@@ -139,6 +139,9 @@ function Lanes({
 
   // Marquee selection
   const [marquee, setMarquee] = useState(null);
+
+  // True while an audio file is being dragged over the timeline
+  const [audioDrag, setAudioDrag] = useState(false);
 
   // Drag state for clips
   const dragState = useRef(null);
@@ -272,6 +275,37 @@ function Lanes({
     dispatch({ type: "createClip", trackId, startBeat: Math.max(0, beat) });
   };
 
+  // File drag-and-drop → import the audio onto whichever track it lands on
+  const onLaneDragOver = (e) => {
+    if (!onDropAudio || !e.dataTransfer) return;
+    const hasFile = Array.from(e.dataTransfer.items || []).some(it => it.kind === "file");
+    if (!hasFile) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    if (!audioDrag) setAudioDrag(true);
+  };
+  const onLaneDragLeave = (e) => {
+    if (!e.currentTarget.contains(e.relatedTarget)) setAudioDrag(false);
+  };
+  const onLaneDrop = (e) => {
+    setAudioDrag(false);
+    if (!onDropAudio || !e.dataTransfer) return;
+    const files = Array.from(e.dataTransfer.files || [])
+      .filter(f => f.type.startsWith("audio/") || /\.(wav|mp3|ogg|m4a|flac|aac)$/i.test(f.name));
+    if (!files.length) return;
+    e.preventDefault();
+    const rect = wrapRef.current.getBoundingClientRect();
+    const scrollLeft = scrollRef.current?.scrollLeft || 0;
+    const scrollTop = scrollRef.current?.scrollTop || 0;
+    const sx = e.clientX - rect.left + scrollLeft;
+    const sy = e.clientY - rect.top + scrollTop;
+    const trackIdx = Math.floor(sy / trackHeight);
+    if (trackIdx < 0 || trackIdx >= tracks.length) return;
+    let beat = sx / zoom;
+    if (snapDivision > 0) beat = Math.round(beat / snapDivision) * snapDivision;
+    onDropAudio(files, tracks[trackIdx].id, Math.max(0, beat));
+  };
+
   return (
     <div
       className="lanes-scroll"
@@ -279,11 +313,14 @@ function Lanes({
       onScroll={(e) => onLaneScroll(e.currentTarget.scrollLeft, e.currentTarget.scrollTop)}
     >
       <div
-        className="lanes-inner"
+        className={"lanes-inner" + (audioDrag ? " audio-drop" : "")}
         ref={wrapRef}
         style={{ width: innerWidth, height: innerHeight }}
         onMouseDown={onWrapMouseDown}
         onDoubleClick={onWrapDoubleClick}
+        onDragOver={onLaneDragOver}
+        onDragLeave={onLaneDragLeave}
+        onDrop={onLaneDrop}
       >
         <GridBg width={innerWidth} height={innerHeight} zoom={zoom} trackHeight={trackHeight} numTracks={tracks.length} />
 

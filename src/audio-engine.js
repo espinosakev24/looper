@@ -1,3 +1,5 @@
+import { getAllAudioBlobs, saveAudioBlob } from "./audio-store.js";
+
 /* ============================================================
    audio-engine.js — Web Audio engine for Looper
    - Procedural synth voices (no external samples needed)
@@ -332,6 +334,9 @@
       this._listeners = new Set();
       this.samples = SAMPLES;
       this.waveCache = {}; // sampleId -> {peaks: Float32Array}
+
+      this._activeSources = new Set(); // live audio BufferSourceNodes
+      this._scheduledAudio = new Set(); // dedup keys for scheduled audio hits
     }
 
     async init() {
@@ -349,6 +354,91 @@
       this.metGain.connect(this.master);
 
       await this._renderWaveforms();
+      await this.loadStoredAudio();
+    }
+
+    // ---- Imported audio samples (wav/mp3) ----
+
+    // Extract a 240-bin peaks array from a channel of PCM data.
+    _computePeaks(data, N = 240) {
+      const peaks = new Float32Array(N);
+      if (!data || data.length === 0) return peaks;
+      const samplesPerBin = Math.max(1, Math.floor(data.length / N));
+      for (let i = 0; i < N; i++) {
+        let max = 0;
+        const start = i * samplesPerBin;
+        const end = Math.min(data.length, start + samplesPerBin);
+        for (let j = start; j < end; j++) {
+          const v = Math.abs(data[j]);
+          if (v > max) max = v;
+        }
+        peaks[i] = max;
+      }
+      return peaks;
+    }
+
+    // Audio clips loop at their natural duration; that duration in *beats*
+    // depends on BPM, so re-derive `length` whenever the tempo changes.
+    _refreshAudioSampleLengths() {
+      for (const id in this.samples) {
+        const s = this.samples[id];
+        if (s && s.kind === "audio") {
+          s.length = Math.max(0.25, (s.duration * this.bpm) / 60);
+        }
+      }
+    }
+
+    // Register a decoded AudioBuffer as a playable sample + waveform.
+    registerAudioSample({ id, name, buffer }) {
+      const data = buffer.numberOfChannels > 0 ? buffer.getChannelData(0) : null;
+      const sample = {
+        name,
+        category: "audio",
+        kind: "audio",
+        buffer,
+        duration: buffer.duration,
+        length: Math.max(0.25, (buffer.duration * this.bpm) / 60),
+      };
+      this.samples[id] = sample;
+      this.waveCache[id] = { peaks: this._computePeaks(data) };
+      return sample;
+    }
+
+    // Decode a wav/mp3 File, register it, and persist the original blob.
+    async importAudioFile(file) {
+      await this.ensureRunning();
+      const arrayBuf = await file.arrayBuffer();
+      const buffer = await this.ctx.decodeAudioData(arrayBuf);
+      const id = "aud_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7);
+      const sample = this.registerAudioSample({ id, name: file.name, buffer });
+      try { await saveAudioBlob(id, file.name, file); } catch (e) { /* storage unavailable */ }
+      return { id, name: file.name, length: sample.length };
+    }
+
+    // Re-load + re-decode every audio file saved in IndexedDB.
+    async loadStoredAudio() {
+      let items = [];
+      try { items = await getAllAudioBlobs(); } catch (e) { return; }
+      for (const it of items) {
+        try {
+          const arrayBuf = await it.blob.arrayBuffer();
+          const buffer = await this.ctx.decodeAudioData(arrayBuf);
+          this.registerAudioSample({ id: it.id, name: it.name, buffer });
+        } catch (e) { /* skip a file that no longer decodes */ }
+      }
+    }
+
+    _trackSource(src) {
+      this._activeSources.add(src);
+      src.onended = () => this._activeSources.delete(src);
+    }
+
+    // Stop every audio buffer that is currently sounding (on stop/pause/seek).
+    _stopAllAudio() {
+      for (const s of this._activeSources) {
+        try { s.stop(); } catch (e) {}
+      }
+      this._activeSources.clear();
     }
 
     // Render each sample offline to extract a peaks array for clip thumbnails.
@@ -396,7 +486,7 @@
         for (const t of this.tracks) this._ensureTrackNode(t);
       }
       if (s.clips) this.clips = s.clips.map(c => ({ ...c }));
-      if (s.bpm != null) this.bpm = s.bpm;
+      if (s.bpm != null) { this.bpm = s.bpm; this._refreshAudioSampleLengths(); }
       if (s.loopStart != null) this.loopStart = s.loopStart;
       if (s.loopEnd != null) this.loopEnd = s.loopEnd;
       if (s.loopEnabled != null) this.loopEnabled = s.loopEnabled;
@@ -459,7 +549,9 @@
       this.contextStartTime = this.ctx.currentTime;
       this._scheduledUpTo = this.position;
       this._lastMetBeat = Math.floor(this.position) - 1;
+      this._scheduledAudio.clear();
       this._interval = setInterval(() => this._tick(), this.tickMs);
+      this._scheduleAudioCatchUp(this.position);
       this._emit();
     }
 
@@ -469,6 +561,7 @@
       this.playing = false;
       clearInterval(this._interval);
       this._interval = null;
+      this._stopAllAudio();
       this._emit();
     }
 
@@ -477,6 +570,8 @@
       clearInterval(this._interval);
       this._interval = null;
       this.position = this.loopEnabled ? this.loopStart : 0;
+      this._stopAllAudio();
+      this._scheduledAudio.clear();
       this._emit();
     }
 
@@ -487,6 +582,9 @@
         this.contextStartTime = this.ctx.currentTime;
         this._scheduledUpTo = this.position;
         this._lastMetBeat = Math.floor(this.position) - 1;
+        this._stopAllAudio();
+        this._scheduledAudio.clear();
+        this._scheduleAudioCatchUp(this.position);
       }
       this._emit();
     }
@@ -577,6 +675,11 @@
         const node = this.trackNodes[track.id];
         if (!node) continue;
         const dest = node.gain;
+        if (sample.kind === "audio") {
+          this._scheduleAudioClip(sample, clip, dest, overlapA, overlapB,
+            (b) => this._beatToTime(b), this.loopEnabled ? this.loopEnd : Infinity);
+          continue;
+        }
         // For each iteration of the sample within overlap range
         for (const ev of sample.pattern) {
           // Find every absolute beat at which this event fires within overlap
@@ -626,6 +729,10 @@
         const node = this.trackNodes[track.id];
         if (!node) continue;
         const dest = node.gain;
+        if (sample.kind === "audio") {
+          this._scheduleAudioClip(sample, clip, dest, overlapA, overlapB, b2t, Infinity);
+          continue;
+        }
         for (const ev of sample.pattern) {
           const firstN = Math.ceil((overlapA - clipStart - ev.b) / sample.length - 0.0001);
           const lastN = Math.floor((overlapB - clipStart - ev.b) / sample.length - 0.0001);
@@ -656,12 +763,88 @@
       o.start(when); o.stop(when + 0.07);
     }
 
+    // Schedule an audio-buffer clip: start the buffer once per loop iteration
+    // that falls inside [overlapA, overlapB). `b2t` maps a beat to ctx time;
+    // `loopClampBeat` caps playback at the loop end so audio never bleeds past it.
+    _scheduleAudioClip(sample, clip, dest, overlapA, overlapB, b2t, loopClampBeat) {
+      const period = sample.length;
+      if (!period || period <= 0 || !sample.buffer) return;
+      const clipStart = clip.startBeat;
+      const clipEnd = clip.startBeat + clip.lengthBeats;
+      const stopBeat = Math.min(clipEnd, loopClampBeat);
+      const stopTime = b2t(stopBeat);
+      const firstN = Math.ceil((overlapA - clipStart) / period - 0.0001);
+      const lastN = Math.floor((overlapB - clipStart) / period - 0.0001);
+      for (let n = Math.max(0, firstN); n <= lastN; n++) {
+        const absBeat = clipStart + n * period;
+        if (absBeat >= clipEnd) break;
+        const when = b2t(absBeat);
+        if (when < this.ctx.currentTime - 0.01) continue;
+        const key = clip.id + "@" + absBeat.toFixed(4);
+        if (this._scheduledAudio.has(key)) continue;
+        this._scheduledAudio.add(key);
+        const src = this.ctx.createBufferSource();
+        src.buffer = sample.buffer;
+        src.connect(dest);
+        src.start(when);
+        if (when + sample.duration > stopTime) src.stop(Math.max(when, stopTime));
+        this._trackSource(src);
+      }
+    }
+
+    // When playback (re)starts inside an audio clip, start the iteration that
+    // is already in progress from the correct offset so it isn't silent.
+    _scheduleAudioCatchUp(P) {
+      if (!this.ctx) return;
+      for (const clip of this.clips) {
+        if (clip.muted) continue;
+        const sample = this.samples[clip.sampleId];
+        if (!sample || sample.kind !== "audio" || !sample.buffer) continue;
+        const track = this.tracks.find(t => t.id === clip.trackId);
+        if (!track) continue;
+        const node = this.trackNodes[track.id];
+        if (!node) continue;
+        const clipStart = clip.startBeat;
+        const clipEnd = clipStart + clip.lengthBeats;
+        if (P < clipStart || P >= clipEnd) continue;
+        const period = sample.length;
+        if (!period || period <= 0) continue;
+        const n = Math.floor((P - clipStart) / period + 0.0001);
+        const iterStartBeat = clipStart + n * period;
+        const offsetBeats = P - iterStartBeat;
+        if (offsetBeats < 0.001) continue; // on a boundary — the scheduler will catch it
+        const offsetSec = (offsetBeats * 60) / this.bpm;
+        if (offsetSec >= sample.duration) continue; // this iteration already finished
+        const when = this.ctx.currentTime + 0.03;
+        const src = this.ctx.createBufferSource();
+        src.buffer = sample.buffer;
+        src.connect(node.gain);
+        src.start(when, offsetSec);
+        let limitBeats = clipEnd - P;
+        if (this.loopEnabled) limitBeats = Math.min(limitBeats, this.loopEnd - P);
+        const limitSec = (limitBeats * 60) / this.bpm;
+        if (limitSec < sample.duration - offsetSec) src.stop(when + Math.max(0, limitSec));
+        this._scheduledAudio.add(clip.id + "@" + iterStartBeat.toFixed(4));
+        this._trackSource(src);
+      }
+    }
+
     // Preview a clip's sample once (for adding clips, color-tagging, etc)
     previewSample(sampleId) {
       if (!this.ctx) return;
       const s = this.samples[sampleId];
       if (!s) return;
       const t0 = this.ctx.currentTime + 0.02;
+      if (s.kind === "audio") {
+        if (!s.buffer) return;
+        const src = this.ctx.createBufferSource();
+        src.buffer = s.buffer;
+        src.connect(this.master);
+        src.start(t0);
+        if (s.duration > 4) src.stop(t0 + 4); // cap long previews
+        this._trackSource(src);
+        return;
+      }
       for (const ev of s.pattern) {
         const t = t0 + (ev.b / this.bpm) * 60;
         const fn = VOICES[ev.i];

@@ -20,6 +20,7 @@ const Icon = {
   upload: <svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="currentColor" strokeWidth="1.4"><path d="M6.5 10 v-8 M3.5 4.5 L6.5 1.5 L9.5 4.5"/><path d="M2 11.5 h9"/></svg>,
   trash: <svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="currentColor" strokeWidth="1.4"><path d="M2.5 3.5 h8 M5 3.5 v-1.2 h3 v1.2 M3.5 3.5 l0.5 8 h5 l0.5 -8"/></svg>,
   plus: <svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="currentColor" strokeWidth="1.6"><path d="M6.5 2 v9 M2 6.5 h9"/></svg>,
+  audio: <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"><path d="M2 6.4v1.2M4.5 3.5v7M7 1.5v11M9.5 4.5v5M12 6.4v1.2"/></svg>,
 };
 
 // Drag-to-scrub numeric field (BPM)
@@ -110,7 +111,7 @@ function TimeReadout({ engine, bpm }) {
 function Transport({
   engine, state, dispatch,
   onPlay, onStop, onRecord, onPause,
-  onShowHelp, onExport, onImport, onClear,
+  onShowHelp, onExport, onImport, onImportAudio, onClear,
 }) {
   const { bpm, loopEnabled, metronomeOn, metronomeVol, masterVol, snapDivision, zoom, recording } = state;
 
@@ -184,6 +185,11 @@ function Transport({
           style={{ width: 64 }}
         />
         <button className="icon-btn" onClick={() => dispatch({ type: "setZoom", value: Math.min(80, zoom + 6) })}>{Icon.zoomIn}</button>
+      </div>
+
+      {/* Add audio */}
+      <div className="tp-group">
+        <button className="tp-btn" onClick={onImportAudio} title="Import audio file (WAV / MP3) — or drag one onto a track">{Icon.audio}</button>
       </div>
 
       {/* Session actions */}

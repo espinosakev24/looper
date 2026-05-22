@@ -344,6 +344,49 @@ function App() {
     setTimeout(() => setToast(t => (t === msg ? null : t)), 1600);
   };
 
+  // Audio import — decode wav/mp3 files and drop them in as looping clips
+  const addAudioFiles = async (files, trackId, startBeat) => {
+    const tid = trackId || state.selectedTrackId || state.tracks[0]?.id;
+    if (!tid || !files.length) return;
+    let placeBeat = Math.max(0, startBeat || 0);
+    let ok = 0, failed = 0;
+    for (const file of files) {
+      try {
+        const { id, length } = await engine.importAudioFile(file);
+        dispatch({ type: "createClip", trackId: tid, sampleId: id, startBeat: placeBeat, length });
+        placeBeat += length;
+        ok++;
+      } catch (err) {
+        failed++;
+      }
+    }
+    if (ok && !failed) showToast(ok === 1 ? "Audio clip added" : `${ok} audio clips added`);
+    else if (ok && failed) showToast(`${ok} added · ${failed} failed`);
+    else showToast("Couldn't import — unsupported audio file");
+  };
+
+  const onImportAudio = () => {
+    const inp = document.createElement("input");
+    inp.type = "file";
+    inp.accept = "audio/*,.wav,.mp3,.ogg,.m4a,.flac,.aac";
+    inp.multiple = true;
+    inp.onchange = (e) => {
+      addAudioFiles(Array.from(e.target.files || []), state.selectedTrackId, Math.floor(engine.getCurrentBeat()));
+    };
+    inp.click();
+  };
+
+  // Stop the browser from navigating away when a file is dropped on the page
+  useEffect(() => {
+    const prevent = (e) => e.preventDefault();
+    window.addEventListener("dragover", prevent);
+    window.addEventListener("drop", prevent);
+    return () => {
+      window.removeEventListener("dragover", prevent);
+      window.removeEventListener("drop", prevent);
+    };
+  }, []);
+
   // Export/Import
   const onExport = () => {
     const out = { ...state, version: 1 };
@@ -399,7 +442,12 @@ function App() {
         engine.previewSample(sid);
       },
       colors: H_A.CLIP_COLORS,
-      samples: H_A.SAMPLE_OPTIONS.map(id => ({ id, ...window.SAMPLES[id] })),
+      samples: [
+        ...H_A.SAMPLE_OPTIONS.map(id => ({ id, ...window.SAMPLES[id] })),
+        ...Object.keys(window.SAMPLES)
+          .filter(id => window.SAMPLES[id] && window.SAMPLES[id].kind === "audio")
+          .map(id => ({ id, ...window.SAMPLES[id] })),
+      ],
       items: [
         { label: "Duplicate", kbd: "D", onClick: () => dispatch({ type: "duplicateSelected" }) },
         { label: clip.muted ? "Unmute" : "Mute", onClick: () => dispatch({ type: "muteSelected" }) },
@@ -487,6 +535,7 @@ function App() {
         onShowHelp={() => setShowHelp(true)}
         onExport={onExport}
         onImport={onImport}
+        onImportAudio={onImportAudio}
         onClear={onClear}
       />
 
@@ -528,6 +577,7 @@ function App() {
               loopEnabled={state.loopEnabled}
               dispatch={dispatch}
               onClipContext={openClipContext}
+              onDropAudio={addAudioFiles}
               onLaneScroll={onLaneScroll}
               scrollRef={lanesScrollRef}
               outlined={tweaks.clipStyle === "outlined"}

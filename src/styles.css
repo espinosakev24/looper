@@ -571,6 +571,18 @@ input { font-family: inherit; }
   /* width and height set inline */
 }
 
+/* Highlight while an audio file is dragged over the timeline */
+.lanes-inner.audio-drop::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 30;
+  background: var(--accent-dim);
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+
 /* Grid background drawn via SVG layer */
 .grid-bg {
   position: absolute;
